@@ -1,0 +1,12 @@
+# clasp
+.clasp.json
+
+# node
+node_modules/
+
+# env
+.env
+
+# mac
+.DS_Store
+
