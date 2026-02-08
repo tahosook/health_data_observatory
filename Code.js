@@ -4,6 +4,17 @@
  * ================================
  */
 
+const TZ = 'Asia/Tokyo';
+const SHEET_DAILY = 'DailyMetrics';
+const SHEET_DASHBOARD = 'Dashboard';
+const DAILY_SYNC_DAYS = 30;
+const WEEKLY_LOOKBACK_DAYS = 14;
+const WEEK_DAYS = 7;
+const TREND_THRESHOLD_KG = 0.5;
+
+const METRIC_WEIGHT = 'com.google.weight';
+const METRIC_BODY_FAT = 'com.google.body.fat.percentage';
+
 /**
  * 週次レビューを実行し、
  * 判定結果とグラフをメールで通知する。
@@ -24,38 +35,21 @@ function weeklyReviewAndNotify() {
  * - 手動での再同期
  */
 function syncDailyMetricsFromFit() {
-  const DAYS = 30;
   const sheet = ensureDailyMetricsSheet();
 
   const values = sheet.getDataRange().getValues();
   const header = values.shift();
-  const dateCol = header.indexOf('date');
+  const dateCol = getHeaderIndex(header, 'date', 'DailyMetrics');
 
   // 既存行の date を yyyy-MM-dd に正規化して Map 化
-  const rowIndexByDate = {};
-  values.forEach((row, i) => {
-    const cellDate = row[dateCol];
-    if (!cellDate) return;
-
-    const key =
-      cellDate instanceof Date
-        ? Utilities.formatDate(cellDate, 'Asia/Tokyo', 'yyyy-MM-dd')
-        : String(cellDate);
-
-    rowIndexByDate[key] = i + 2; // header + 1, 1-indexed
-  });
+  const rowIndexByDate = buildRowIndexByDate(values, dateCol);
 
   const weightByDate =
-    fetchDailyMetricMapFromFit('com.google.weight', DAYS);
+    fetchDailyMetricMapFromFit(METRIC_WEIGHT, DAILY_SYNC_DAYS);
   const bodyFatByDate =
-    fetchDailyMetricMapFromFit('com.google.body.fat.percentage', DAYS);
+    fetchDailyMetricMapFromFit(METRIC_BODY_FAT, DAILY_SYNC_DAYS);
 
-  const dates = new Set([
-    ...Object.keys(weightByDate),
-    ...Object.keys(bodyFatByDate)
-  ]);
-
-  dates.forEach(date => {
+  getUnionDates(weightByDate, bodyFatByDate).forEach(date => {
     const row = [
       date,
       weightByDate[date] ?? null,
@@ -88,16 +82,12 @@ function syncDailyMetricsFromFit() {
 function evaluateWeeklyTrend() {
   const sheet = SpreadsheetApp
     .getActiveSpreadsheet()
-    .getSheetByName('DailyMetrics');
+    .getSheetByName(SHEET_DAILY);
 
-  if (!sheet) {
-    return '判定不可（DailyMetrics が存在しない）';
-  }
+  if (!sheet) return `判定不可（${SHEET_DAILY} が存在しない）`;
 
   const values = sheet.getDataRange().getValues();
-  if (values.length <= 1) {
-    return '判定不可（データ不足）';
-  }
+  if (values.length <= 1) return '判定不可（データ不足）';
 
   const header = values.shift();
   const weightCol = header.indexOf('weight_kg');
@@ -106,24 +96,22 @@ function evaluateWeeklyTrend() {
     return '判定不可（weight_kg 列なし）';
   }
 
-  const recentWeights = values
-    .slice(-14)
-    .map(row => row[weightCol])
-    .filter(v => typeof v === 'number');
+  const recentWeights =
+    getRecentNumericValues(values, weightCol, WEEKLY_LOOKBACK_DAYS);
 
-  if (recentWeights.length < 14) {
-    return '判定不可（14日分未満）';
+  if (recentWeights.length < WEEKLY_LOOKBACK_DAYS) {
+    return `判定不可（${WEEKLY_LOOKBACK_DAYS}日分未満）`;
   }
 
   const prevWeekAvg =
-    calculateAverage(recentWeights.slice(0, 7));
+    calculateAverage(recentWeights.slice(0, WEEK_DAYS));
   const thisWeekAvg =
-    calculateAverage(recentWeights.slice(7));
+    calculateAverage(recentWeights.slice(WEEK_DAYS));
 
   const diff = thisWeekAvg - prevWeekAvg;
 
-  if (diff <= -0.5) return '改善';
-  if (diff >= 0.5) return '悪化';
+  if (diff <= -TREND_THRESHOLD_KG) return '改善';
+  if (diff >= TREND_THRESHOLD_KG) return '悪化';
   return '横ばい';
 }
 
@@ -188,7 +176,11 @@ ${dashboardUrl}
 function exportDashboardChartsAsImages(indices) {
   const sheet = SpreadsheetApp
     .getActiveSpreadsheet()
-    .getSheetByName('Dashboard');
+    .getSheetByName(SHEET_DASHBOARD);
+
+  if (!sheet) {
+    throw new Error('Dashboard sheet not found');
+  }
 
   const charts = sheet.getCharts();
 
@@ -204,7 +196,7 @@ function exportDashboardChartsAsImages(indices) {
  */
 function getDashboardUrl() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName('Dashboard');
+  const sheet = ss.getSheetByName(SHEET_DASHBOARD);
 
   if (!sheet) {
     throw new Error('Dashboard sheet not found');
@@ -226,10 +218,10 @@ function getDashboardUrl() {
  */
 function ensureDailyMetricsSheet() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sheet = ss.getSheetByName('DailyMetrics');
+  let sheet = ss.getSheetByName(SHEET_DAILY);
 
   if (!sheet) {
-    sheet = ss.insertSheet('DailyMetrics');
+    sheet = ss.insertSheet(SHEET_DAILY);
     sheet.appendRow(['date', 'weight_kg', 'body_fat_pct']);
   }
 
@@ -274,7 +266,7 @@ function fetchDailyMetricMapFromFit(dataTypeName, days) {
       ds.point.forEach(p => {
         const date = Utilities.formatDate(
           new Date(Number(p.endTimeNanos / 1e6)),
-          'Asia/Tokyo',
+          TZ,
           'yyyy-MM-dd'
         );
 
@@ -345,4 +337,50 @@ function authorizeGoogleFit() {
  */
 function calculateAverage(values) {
   return values.reduce((sum, v) => sum + v, 0) / values.length;
+}
+
+/**
+ * ================================
+ * Internal Helpers
+ * ================================
+ */
+
+function getHeaderIndex(header, name, sheetName) {
+  const index = header.indexOf(name);
+  if (index === -1) {
+    throw new Error(`${sheetName} に ${name} 列が存在しない`);
+  }
+  return index;
+}
+
+function normalizeDateKey(value) {
+  if (value instanceof Date) {
+    return Utilities.formatDate(value, TZ, 'yyyy-MM-dd');
+  }
+  return String(value);
+}
+
+function buildRowIndexByDate(values, dateCol) {
+  const rowIndexByDate = Object.create(null);
+  values.forEach((row, i) => {
+    const cellDate = row[dateCol];
+    if (!cellDate) return;
+    rowIndexByDate[normalizeDateKey(cellDate)] = i + 2; // header + 1, 1-indexed
+  });
+  return rowIndexByDate;
+}
+
+function getUnionDates() {
+  const dates = new Set();
+  for (let i = 0; i < arguments.length; i++) {
+    Object.keys(arguments[i] || {}).forEach(d => dates.add(d));
+  }
+  return Array.from(dates);
+}
+
+function getRecentNumericValues(rows, colIndex, count) {
+  return rows
+    .slice(-count)
+    .map(row => row[colIndex])
+    .filter(v => typeof v === 'number');
 }
