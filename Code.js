@@ -15,6 +15,7 @@ const TREND_THRESHOLD_KG = 0.5;
 const METRIC_WEIGHT = 'com.google.weight';
 const METRIC_BODY_FAT = 'com.google.body.fat.percentage';
 
+
 /**
  * 週次レビューを実行し、
  * 判定結果とグラフをメールで通知する。
@@ -22,8 +23,8 @@ const METRIC_BODY_FAT = 'com.google.body.fat.percentage';
  * 週次トリガーから呼び出す唯一の関数。
  */
 function weeklyReviewAndNotify() {
-  const verdict = evaluateWeeklyTrend();
-  sendWeeklyReviewMailWithDashboardCharts(verdict);
+  const verdict = evaluateWeeklyTrendVerdict();
+  sendWeeklyReviewEmailWithDashboardCharts(verdict);
 }
 
 /**
@@ -35,21 +36,32 @@ function weeklyReviewAndNotify() {
  * - 手動での再同期
  */
 function syncDailyMetricsFromFit() {
-  const sheet = ensureDailyMetricsSheet();
+  const sheet = getOrCreateDailyMetricsSheet();
 
   const values = sheet.getDataRange().getValues();
   const header = values.shift();
-  const dateCol = getHeaderIndex(header, 'date', 'DailyMetrics');
+  const dateCol = getRequiredHeaderIndex(
+    header,
+    'date',
+    SHEET_DAILY
+  );
 
   // 既存行の date を yyyy-MM-dd に正規化して Map 化
-  const rowIndexByDate = buildRowIndexByDate(values, dateCol);
+  const rowIndexByDate =
+    buildRowIndexByDateKey(values, dateCol);
 
   const weightByDate =
-    fetchDailyMetricMapFromFit(METRIC_WEIGHT, DAILY_SYNC_DAYS);
+    fetchDailyMetricMapFromFit(
+      METRIC_WEIGHT,
+      DAILY_SYNC_DAYS
+    );
   const bodyFatByDate =
-    fetchDailyMetricMapFromFit(METRIC_BODY_FAT, DAILY_SYNC_DAYS);
+    fetchDailyMetricMapFromFit(
+      METRIC_BODY_FAT,
+      DAILY_SYNC_DAYS
+    );
 
-  getUnionDates(weightByDate, bodyFatByDate).forEach(date => {
+  getUnionDateKeys(weightByDate, bodyFatByDate).forEach(date => {
     const row = [
       date,
       weightByDate[date] ?? null,
@@ -79,7 +91,7 @@ function syncDailyMetricsFromFit() {
  * 直近2週間の体重データを使って、
  * 週次の傾向を「改善 / 横ばい / 悪化」で判定する。
  */
-function evaluateWeeklyTrend() {
+function evaluateWeeklyTrendVerdict() {
   const sheet = SpreadsheetApp
     .getActiveSpreadsheet()
     .getSheetByName(SHEET_DAILY);
@@ -126,7 +138,7 @@ function evaluateWeeklyTrend() {
  * 週次レビュー結果と Dashboard のグラフを
  * メールで通知する。
  */
-function sendWeeklyReviewMailWithDashboardCharts(verdict) {
+function sendWeeklyReviewEmailWithDashboardCharts(verdict) {
   const to = PropertiesService
     .getScriptProperties()
     .getProperty('NOTIFY_EMAIL');
@@ -216,7 +228,7 @@ function getDashboardUrl() {
  * DailyMetrics シートを取得する。
  * 存在しない場合は新規作成する。
  */
-function ensureDailyMetricsSheet() {
+function getOrCreateDailyMetricsSheet() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName(SHEET_DAILY);
 
@@ -294,7 +306,7 @@ function createGoogleFitOAuthService() {
     .setTokenUrl('https://oauth2.googleapis.com/token')
     .setClientId(props.getProperty('FIT_CLIENT_ID'))
     .setClientSecret(props.getProperty('FIT_CLIENT_SECRET'))
-    .setCallbackFunction('authCallback')
+    .setCallbackFunction('handleGoogleFitAuthCallback')
     .setPropertyStore(PropertiesService.getUserProperties())
     .setScope('https://www.googleapis.com/auth/fitness.body.read')
     .setParam('access_type', 'offline')
@@ -305,7 +317,7 @@ function createGoogleFitOAuthService() {
  * Google OAuth 認可後のコールバック。
  * 初回セットアップ時のみ使用される。
  */
-function authCallback(request) {
+function handleGoogleFitAuthCallback(request) {
   const service = createGoogleFitOAuthService();
   const authorized = service.handleCallback(request);
   return HtmlService.createHtmlOutput(
@@ -316,7 +328,7 @@ function authCallback(request) {
 /**
  * Google Fit への初回認証を開始する。
  */
-function authorizeGoogleFit() {
+function startGoogleFitAuthorization() {
   const service = createGoogleFitOAuthService();
   if (!service.hasAccess()) {
     Logger.log(service.getAuthorizationUrl());
@@ -345,7 +357,11 @@ function calculateAverage(values) {
  * ================================
  */
 
-function getHeaderIndex(header, name, sheetName) {
+/**
+ * 指定したヘッダの列インデックスを取得する。
+ * 存在しない場合は例外を投げる。
+ */
+function getRequiredHeaderIndex(header, name, sheetName) {
   const index = header.indexOf(name);
   if (index === -1) {
     throw new Error(`${sheetName} に ${name} 列が存在しない`);
@@ -353,24 +369,33 @@ function getHeaderIndex(header, name, sheetName) {
   return index;
 }
 
-function normalizeDateKey(value) {
+/**
+ * 日付セル値を yyyy-MM-dd のキーに正規化する。
+ */
+function normalizeDateToKey(value) {
   if (value instanceof Date) {
     return Utilities.formatDate(value, TZ, 'yyyy-MM-dd');
   }
   return String(value);
 }
 
-function buildRowIndexByDate(values, dateCol) {
+/**
+ * date 列の値から、行番号(1-indexed)のMapを作る。
+ */
+function buildRowIndexByDateKey(values, dateCol) {
   const rowIndexByDate = Object.create(null);
   values.forEach((row, i) => {
     const cellDate = row[dateCol];
     if (!cellDate) return;
-    rowIndexByDate[normalizeDateKey(cellDate)] = i + 2; // header + 1, 1-indexed
+    rowIndexByDate[normalizeDateToKey(cellDate)] = i + 2; // header + 1, 1-indexed
   });
   return rowIndexByDate;
 }
 
-function getUnionDates() {
+/**
+ * 複数の date -> value Map から date の集合を返す。
+ */
+function getUnionDateKeys() {
   const dates = new Set();
   for (let i = 0; i < arguments.length; i++) {
     Object.keys(arguments[i] || {}).forEach(d => dates.add(d));
@@ -378,6 +403,9 @@ function getUnionDates() {
   return Array.from(dates);
 }
 
+/**
+ * 末尾から指定数の数値のみ抽出する。
+ */
 function getRecentNumericValues(rows, colIndex, count) {
   return rows
     .slice(-count)
