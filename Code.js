@@ -2,6 +2,7 @@
  * ================================
  * Entry Points (Triggers)
  * ================================
+ * README: https://github.com/tahosook/health_data_observatory/blob/main/README.md
  */
 
 const TZ = 'Asia/Tokyo';
@@ -40,6 +41,20 @@ function weeklyReviewAndNotify() {
  * - 手動での再同期
  */
 function syncDailyMetricsFromFit() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) {
+    Logger.log('[syncDailyMetricsFromFit] 別の同期処理が実行中のため終了します');
+    return;
+  }
+
+  try {
+    syncDailyMetricsFromFitLocked();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function syncDailyMetricsFromFitLocked() {
   const sheet = getOrCreateDailyMetricsSheet();
 
   const values = sheet.getDataRange().getValues();
@@ -75,11 +90,24 @@ function syncDailyMetricsFromFit() {
       startDate
     );
 
-  getUnionDateKeys(weightByDate, bodyFatByDate).forEach(date => {
+  getUnionDateKeys(weightByDate, bodyFatByDate).sort().forEach(date => {
+    const existingRow = getExistingRowByDate(
+      values,
+      dateCol,
+      date
+    );
     const row = [
       date,
-      weightByDate[date] ?? null,
-      bodyFatByDate[date] ?? null
+      hasOwnProperty(weightByDate, date)
+        ? weightByDate[date]
+        : existingRow
+          ? existingRow[1]
+          : null,
+      hasOwnProperty(bodyFatByDate, date)
+        ? bodyFatByDate[date]
+        : existingRow
+          ? existingRow[2]
+          : null
     ];
 
     if (rowIndexByDate[date]) {
@@ -122,8 +150,17 @@ function evaluateWeeklyTrendVerdict() {
     return '判定不可（weight_kg 列なし）';
   }
 
-  const recentWeights =
-    getRecentNumericValues(values, weightCol, WEEKLY_LOOKBACK_DAYS);
+  const dateCol = header.indexOf('date');
+  if (dateCol === -1) {
+    return '判定不可（date 列なし）';
+  }
+
+  const recentWeights = getRecentWeightRecords(
+    values,
+    dateCol,
+    weightCol,
+    WEEKLY_LOOKBACK_DAYS
+  );
 
   if (recentWeights.length < WEEKLY_LOOKBACK_DAYS) {
     return `判定不可（${WEEKLY_LOOKBACK_DAYS}日分未満）`;
@@ -153,13 +190,7 @@ function evaluateWeeklyTrendVerdict() {
  * メールで通知する。
  */
 function sendWeeklyReviewEmailWithDashboardCharts(verdict) {
-  const to = PropertiesService
-    .getScriptProperties()
-    .getProperty('NOTIFY_EMAIL');
-
-  if (!to) {
-    throw new Error('NOTIFY_EMAIL is not set in Script Properties');
-  }
+  const to = getRequiredScriptProperty('NOTIFY_EMAIL');
 
   const dashboardUrl = getDashboardUrl();
 
@@ -209,6 +240,12 @@ function exportDashboardChartsAsImages(indices) {
   }
 
   const charts = sheet.getCharts();
+
+  if (charts.length < 2) {
+    throw new Error(
+      `Dashboard に必要なグラフがありません（必要: 2個、実際: ${charts.length}個）`
+    );
+  }
 
   return indices.map(index =>
     charts[index]
@@ -304,17 +341,28 @@ function fetchDailyMetricMapFromFit(dataTypeName, startDate) {
         headers: {
           Authorization: 'Bearer ' + service.getAccessToken()
         },
-        payload: JSON.stringify(payload)
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
       }
     );
 
-    const json = JSON.parse(res.getContentText());
+    const responseCode = res.getResponseCode();
+    const responseText = res.getContentText();
+    if (responseCode < 200 || responseCode >= 300) {
+      throw new Error(
+        `Google Fit API error (${responseCode}): ${responseText.slice(0, 1000)}`
+      );
+    }
+
+    const json = JSON.parse(responseText);
 
     if (!json.bucket) continue;
 
     json.bucket.forEach(bucket => {
       bucket.dataset.forEach(ds => {
         ds.point.forEach(p => {
+          if (!p.value || !p.value[0]) return;
+
           const date = Utilities.formatDate(
             new Date(Number(p.endTimeNanos / 1e6)),
             TZ,
@@ -326,7 +374,10 @@ function fetchDailyMetricMapFromFit(dataTypeName, startDate) {
             p.value[0].intVal ??
             null;
 
-          result[date] = value;
+          if (isFiniteNumber(value)) {
+            // 同一日付は最後に返された有効値を採用する。
+            result[date] = value;
+          }
         });
       });
     });
@@ -339,13 +390,11 @@ function fetchDailyMetricMapFromFit(dataTypeName, startDate) {
  * Google Fit API 用の OAuth2 Service を生成する。
  */
 function createGoogleFitOAuthService() {
-  const props = PropertiesService.getScriptProperties();
-
   return OAuth2.createService('GoogleFit')
     .setAuthorizationBaseUrl('https://accounts.google.com/o/oauth2/auth')
     .setTokenUrl('https://oauth2.googleapis.com/token')
-    .setClientId(props.getProperty('FIT_CLIENT_ID'))
-    .setClientSecret(props.getProperty('FIT_CLIENT_SECRET'))
+    .setClientId(getRequiredScriptProperty('FIT_CLIENT_ID'))
+    .setClientSecret(getRequiredScriptProperty('FIT_CLIENT_SECRET'))
     .setCallbackFunction('handleGoogleFitAuthCallback')
     .setPropertyStore(PropertiesService.getUserProperties())
     .setScope('https://www.googleapis.com/auth/fitness.body.read')
@@ -389,6 +438,18 @@ function startGoogleFitAuthorization() {
  */
 function calculateAverage(values) {
   return values.reduce((sum, v) => sum + v, 0) / values.length;
+}
+
+function getRequiredScriptProperty(name) {
+  const value = PropertiesService
+    .getScriptProperties()
+    .getProperty(name);
+
+  if (!value) {
+    throw new Error(`${name} is not set in Script Properties`);
+  }
+
+  return value;
 }
 
 /**
@@ -478,6 +539,23 @@ function buildRowIndexByDateKey(values, dateCol) {
   return rowIndexByDate;
 }
 
+function getExistingRowByDate(values, dateCol, date) {
+  for (let i = values.length - 1; i >= 0; i--) {
+    if (normalizeDateToKey(values[i][dateCol]) === date) {
+      return values[i];
+    }
+  }
+  return null;
+}
+
+function hasOwnProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && isFinite(value);
+}
+
 /**
  * 複数の date -> value Map から date の集合を返す。
  */
@@ -490,11 +568,23 @@ function getUnionDateKeys() {
 }
 
 /**
- * 末尾から指定数の数値のみ抽出する。
+ * 日付順に並べた有効な体重測定から、最新の指定件数を抽出する。
  */
-function getRecentNumericValues(rows, colIndex, count) {
-  return rows
-    .slice(-count)
-    .map(row => row[colIndex])
-    .filter(v => typeof v === 'number');
+function getRecentWeightRecords(rows, dateCol, weightCol, count) {
+  const recordByDate = Object.create(null);
+
+  rows.forEach(row => {
+    const date = normalizeDateToKey(row[dateCol]);
+    const weight = row[weightCol];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isFiniteNumber(weight)) {
+      return;
+    }
+
+    recordByDate[date] = { date, weight };
+  });
+
+  return Object.keys(recordByDate)
+    .sort()
+    .map(date => recordByDate[date].weight)
+    .slice(-count);
 }
