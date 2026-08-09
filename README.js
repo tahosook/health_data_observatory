@@ -81,7 +81,12 @@
  *
  * 【日次（毎朝）】
  * - syncDailyMetricsFromFit
- *   → Google Fit から直近30日分を取得し DailyMetrics を更新
+ *   → Google Fit からデータを取得し DailyMetrics を更新
+ *   → 取得範囲は BACKFILL_START_DATE（2026-04-01）が設定されているため、
+ *     4/1 以降の全量を取得（バックフィル）
+ *   → 既存データがある場合はシート最古日付と BACKFILL_START_DATE の
+ *     小さい方（より過去）から取得し、欠落を確実に埋める
+ *   → BACKFILL_START_DATE が未設定の場合は直近 DAILY_SYNC_DAYS（30日）分のみ取得
  *
  * 【週次（週1回）】
  * - weeklyReviewAndNotify
