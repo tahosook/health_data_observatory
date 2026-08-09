@@ -156,6 +156,36 @@
  *
  *
  * ============================================================
+ * ■ トラブルシュート
+ * ============================================================
+ *
+ * 【エラー】Access not granted or expired.
+ * 原因: Google Fit API の OAuth2 トークンが無効
+ *       （未認可 / 期限切れ / 取り消し）
+ *
+ * 対処手順:
+ * 1. resetGoogleFitAuthorization() を実行（トークン破棄）
+ * 2. startGoogleFitAuthorization() を実行
+ * 3. 実行ログに表示された認可 URL をブラウザで開いて許可
+ * 4. syncDailyMetricsFromFit() を実行して正常動作を確認
+ *
+ * それでも解決しない場合:
+ * - Google アカウントのアクセス権限を確認
+ *   https://myaccount.google.com/permissions
+ *   → 「Health Data Observatory」が「アクセスあり」か
+ *
+ * - Google Cloud Console を確認
+ *   → OAuth 同意画面が「テスト中」の場合、
+ *     承認済みユーザーに自分のアカウントが登録されているか
+ *   → クライアントID / シークレットが
+ *     Script Properties の FIT_CLIENT_ID / FIT_CLIENT_SECRET と一致するか
+ *   → Fitness API が有効になっているか
+ *
+ * - Script Properties の設定を再確認
+ *   → FIT_CLIENT_ID / FIT_CLIENT_SECRET / NOTIFY_EMAIL
+ *
+ *
+ * ============================================================
  * ■ 運用ルール（重要）
  * ============================================================
  *

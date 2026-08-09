@@ -246,6 +246,15 @@ function getOrCreateDailyMetricsSheet() {
  */
 function fetchDailyMetricMapFromFit(dataTypeName, days) {
   const service = createGoogleFitOAuthService();
+
+  if (!service.hasAccess()) {
+    throw new Error(
+      'Google Fit へのアクセス権がありません。' +
+      'startGoogleFitAuthorization() で再認証してください。' +
+      '（トークンが失効・取り消しされた場合は resetGoogleFitAuthorization() も実行）'
+    );
+  }
+
   const now = Date.now();
   const start = now - days * 24 * 60 * 60 * 1000;
 
@@ -356,6 +365,16 @@ function calculateAverage(values) {
  * Internal Helpers
  * ================================
  */
+
+/**
+ * Google Fit の OAuth トークンと認可状態をリセットする。
+ * トークンが失効・取り消しされた場合に再認証するために使用する。
+ */
+function resetGoogleFitAuthorization() {
+  const service = createGoogleFitOAuthService();
+  service.reset();
+  Logger.log('OAuth token has been reset. Run startGoogleFitAuthorization() to re-authorize.');
+}
 
 /**
  * 指定したヘッダの列インデックスを取得する。
