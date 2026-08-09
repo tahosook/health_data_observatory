@@ -8,7 +8,8 @@ const TZ = 'Asia/Tokyo';
 const SHEET_DAILY = 'DailyMetrics';
 const SHEET_DASHBOARD = 'Dashboard';
 const DAILY_SYNC_DAYS = 30;
-const BACKFILL_START_DATE = '2026-04-01';
+const BACKFILL_START_DATE = ''; // 空文字にすると従来通り直近 DAILY_SYNC_DAYS 日分のみ取得
+//const BACKFILL_START_DATE = '2026-04-01';
 // Google Fit aggregate API の1リクエストあたりの取得期間制限に対応する分割単位
 const AGGREGATE_CHUNK_DAYS = 30;
 const WEEKLY_LOOKBACK_DAYS = 14;
@@ -58,6 +59,10 @@ function syncDailyMetricsFromFit() {
   // 未設定なら従来通り直近 DAILY_SYNC_DAYS 日分のみ取得
   const startDate =
     resolveSyncStartDate(values, dateCol);
+
+  Logger.log(
+    `[syncDailyMetricsFromFit] 取得対象: ${startDate} 〜 ${Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss')}`
+  );
 
   const weightByDate =
     fetchDailyMetricMapFromFit(
