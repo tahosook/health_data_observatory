@@ -8,6 +8,9 @@ const TZ = 'Asia/Tokyo';
 const SHEET_DAILY = 'DailyMetrics';
 const SHEET_DASHBOARD = 'Dashboard';
 const DAILY_SYNC_DAYS = 30;
+const BACKFILL_START_DATE = '2026-04-01';
+// Google Fit aggregate API の1リクエストあたりの取得期間制限に対応する分割単位
+const AGGREGATE_CHUNK_DAYS = 30;
 const WEEKLY_LOOKBACK_DAYS = 14;
 const WEEK_DAYS = 7;
 const TREND_THRESHOLD_KG = 0.5;
@@ -50,15 +53,21 @@ function syncDailyMetricsFromFit() {
   const rowIndexByDate =
     buildRowIndexByDateKey(values, dateCol);
 
+  // 取得開始日を解決する
+  // BACKFILL_START_DATE が設定されていれば 4/1 から全量取得、
+  // 未設定なら従来通り直近 DAILY_SYNC_DAYS 日分のみ取得
+  const startDate =
+    resolveSyncStartDate(values, dateCol);
+
   const weightByDate =
     fetchDailyMetricMapFromFit(
       METRIC_WEIGHT,
-      DAILY_SYNC_DAYS
+      startDate
     );
   const bodyFatByDate =
     fetchDailyMetricMapFromFit(
       METRIC_BODY_FAT,
-      DAILY_SYNC_DAYS
+      startDate
     );
 
   getUnionDateKeys(weightByDate, bodyFatByDate).forEach(date => {
@@ -243,8 +252,12 @@ function getOrCreateDailyMetricsSheet() {
 /**
  * Google Fit から指定した Body 系データを
  * 日次単位で取得し、date -> value の Map に変換する。
+ *
+ * Google Fit の aggregate API は 1 リクエストあたりの
+ * 取得期間に制限があるため、AGGREGATE_CHUNK_DAYS 日ごとに
+ * 分割してリクエストし、結果を 1 つの Map にまとめる。
  */
-function fetchDailyMetricMapFromFit(dataTypeName, days) {
+function fetchDailyMetricMapFromFit(dataTypeName, startDate) {
   const service = createGoogleFitOAuthService();
 
   if (!service.hasAccess()) {
@@ -256,50 +269,63 @@ function fetchDailyMetricMapFromFit(dataTypeName, days) {
   }
 
   const now = Date.now();
-  const start = now - days * 24 * 60 * 60 * 1000;
+  // startDate は 'yyyy-MM-dd'（Asia/Tokyo）で受け取る
+  const chunkStartMillis =
+    new Date(startDate + 'T00:00:00+09:00').getTime();
+  const chunkSizeMillis =
+    AGGREGATE_CHUNK_DAYS * 24 * 60 * 60 * 1000;
 
-  const payload = {
-    aggregateBy: [{ dataTypeName }],
-    bucketByTime: { durationMillis: 24 * 60 * 60 * 1000 },
-    startTimeMillis: start,
-    endTimeMillis: now
-  };
-
-  const res = UrlFetchApp.fetch(
-    'https://www.googleapis.com/fitness/v1/users/me/dataset:aggregate',
-    {
-      method: 'post',
-      contentType: 'application/json',
-      headers: {
-        Authorization: 'Bearer ' + service.getAccessToken()
-      },
-      payload: JSON.stringify(payload)
-    }
-  );
-
-  const json = JSON.parse(res.getContentText());
   const result = {};
 
-  if (!json.bucket) return result;
+  for (
+    let start = chunkStartMillis;
+    start < now;
+    start += chunkSizeMillis
+  ) {
+    const end = Math.min(start + chunkSizeMillis, now);
 
-  json.bucket.forEach(bucket => {
-    bucket.dataset.forEach(ds => {
-      ds.point.forEach(p => {
-        const date = Utilities.formatDate(
-          new Date(Number(p.endTimeNanos / 1e6)),
-          TZ,
-          'yyyy-MM-dd'
-        );
+    const payload = {
+      aggregateBy: [{ dataTypeName }],
+      bucketByTime: { durationMillis: 24 * 60 * 60 * 1000 },
+      startTimeMillis: start,
+      endTimeMillis: end
+    };
 
-        const value =
-          p.value[0].fpVal ??
-          p.value[0].intVal ??
-          null;
+    const res = UrlFetchApp.fetch(
+      'https://www.googleapis.com/fitness/v1/users/me/dataset:aggregate',
+      {
+        method: 'post',
+        contentType: 'application/json',
+        headers: {
+          Authorization: 'Bearer ' + service.getAccessToken()
+        },
+        payload: JSON.stringify(payload)
+      }
+    );
 
-        result[date] = value;
+    const json = JSON.parse(res.getContentText());
+
+    if (!json.bucket) continue;
+
+    json.bucket.forEach(bucket => {
+      bucket.dataset.forEach(ds => {
+        ds.point.forEach(p => {
+          const date = Utilities.formatDate(
+            new Date(Number(p.endTimeNanos / 1e6)),
+            TZ,
+            'yyyy-MM-dd'
+          );
+
+          const value =
+            p.value[0].fpVal ??
+            p.value[0].intVal ??
+            null;
+
+          result[date] = value;
+        });
       });
     });
-  });
+  }
 
   return result;
 }
@@ -396,6 +422,42 @@ function normalizeDateToKey(value) {
     return Utilities.formatDate(value, TZ, 'yyyy-MM-dd');
   }
   return String(value);
+}
+
+/**
+ * 同期の取得開始日を解決する。
+ *
+ * BACKFILL_START_DATE が設定されている場合:
+ *  - シートが空の場合は BACKFILL_START_DATE を返す
+ *  - 既存データがある場合は「シート最古日付」と「BACKFILL_START_DATE」の
+ *    小さい方（より過去）を返し、欠落を確実に埋める
+ *
+ * BACKFILL_START_DATE が未設定（null / 空文字）の場合:
+ *  - 従来通り直近 DAILY_SYNC_DAYS 日分の開始日を返す
+ */
+function resolveSyncStartDate(values, dateCol) {
+  if (BACKFILL_START_DATE) {
+    const dates = values
+      .map(row => normalizeDateToKey(row[dateCol]))
+      .filter(Boolean)
+      .sort();
+
+    if (dates.length === 0) {
+      return BACKFILL_START_DATE;
+    }
+
+    return dates[0] < BACKFILL_START_DATE
+      ? dates[0]
+      : BACKFILL_START_DATE;
+  }
+
+  const startMillis =
+    Date.now() - DAILY_SYNC_DAYS * 24 * 60 * 60 * 1000;
+  return Utilities.formatDate(
+    new Date(startMillis),
+    TZ,
+    'yyyy-MM-dd'
+  );
 }
 
 /**
